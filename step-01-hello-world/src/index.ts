@@ -18,6 +18,7 @@ function buildServer(): McpServer {
       inputSchema: z.object({
         name: z.string().min(1).describe("The name of the person to greet"),
       }),
+      annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
     async ({ name }) => ({
       content: [{ type: "text", text: `Hello, ${name}! Welcome to Stockroom.` }],
@@ -36,6 +37,7 @@ function buildServer(): McpServer {
           .optional()
           .describe("An IANA timezone name such as Asia/Karachi or Europe/London"),
       }),
+      annotations: { readOnlyHint: true, openWorldHint: false },
     },
     async ({ timezone }) => {
       const zone = timezone ?? "Asia/Karachi";
