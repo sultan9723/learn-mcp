@@ -16,7 +16,12 @@ function buildServer(): McpServer {
       description:
         "Say hello to a person by name. Use this when the user asks to greet, welcome or say hi to someone.",
       inputSchema: z.object({
-        name: z.string().min(1).describe("The name of the person to greet"),
+        name: z
+          .string()
+          .trim()
+          .min(1)
+          .max(100)
+          .describe("The name of the person to greet (1 to 100 characters)"),
       }),
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
@@ -34,6 +39,9 @@ function buildServer(): McpServer {
       inputSchema: z.object({
         timezone: z
           .string()
+          .trim()
+          .min(1)
+          .max(64)
           .optional()
           .describe("An IANA timezone name such as Asia/Karachi or Europe/London"),
       }),
@@ -48,7 +56,9 @@ function buildServer(): McpServer {
           timeStyle: "long",
         }).format(new Date());
         return { content: [{ type: "text", text: `${text} (${zone})` }] };
-      } catch {
+      } catch (error) {
+        // Only an unknown timezone is the caller's mistake; anything else is a real bug.
+        if (!(error instanceof RangeError)) throw error;
         return {
           isError: true,
           content: [
@@ -66,7 +76,7 @@ function buildServer(): McpServer {
 const mcpHandler = createMcpHandler(buildServer);
 
 export default {
-  fetch(request: Request, env: unknown, ctx: ExecutionContext) {
+  fetch(request: Request, env: Env, ctx: ExecutionContext) {
     return mcpHandler(request, env, ctx);
   },
-};
+} satisfies ExportedHandler<Env>;
