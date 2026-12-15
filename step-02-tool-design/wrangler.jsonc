@@ -1,0 +1,10 @@
+{
+	"name": "learn-mcp-step-02",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-12-09",
+	// The notes live in Workers KV, shared by every copy of the Worker.
+	// One binding: the code reads env.NOTES, so the namespace id goes on it.
+	"kv_namespaces": [
+		{ "binding": "NOTES", "id": "300a51217d2245e3a4a950d80c1a0f49" }
+	]
+}
