@@ -1,15 +1,51 @@
-import { exports } from "cloudflare:workers";
-import { describe, expect, it } from "vitest";
+import { env } from "cloudflare:workers";
+import { beforeAll, describe, expect, it } from "vitest";
+import { createHandler } from "../src/index";
+import { createTestAuth } from "./helpers/auth";
+
+// One authenticated user, one org: these tests exercise the CRUD/resource/
+// prompt behaviour from steps 2-3, now through the same auth path every
+// real request takes (see tenant-isolation.test.ts for the isolation rules
+// this step adds).
+const auth = createTestAuth();
+const handler = createHandler(auth);
 
 let nextId = 1;
+let userId: string;
+let orgId: string;
+let headers: Headers;
+
+beforeAll(async () => {
+  const ctx = await auth.$context;
+  if (!ctx.test) throw new Error("testUtils() plugin not loaded");
+  const test = ctx.test;
+  // TestHelpers types these as optional because testUtils() doesn't know
+  // statically that organization() is also loaded — it is, per createTestAuth.
+  const createOrganization = test.createOrganization!;
+  const saveOrganization = test.saveOrganization!;
+  const addMember = test.addMember!;
+
+  const org = createOrganization({ name: "Org", slug: "org" });
+  await saveOrganization(org);
+  orgId = org.id as string;
+
+  const user = test.createUser({ email: "rep@org.test" });
+  await test.saveUser(user);
+  userId = user.id;
+  await addMember({ organizationId: orgId, userId: user.id, role: "member" });
+
+  headers = await test.getAuthHeaders({ userId: user.id });
+  await auth.api.setActiveOrganization({ body: { organizationId: orgId }, headers });
+});
 
 // Sends one JSON-RPC request to /mcp and returns the parsed JSON-RPC response.
 // The server may answer as plain JSON or as one Server-Sent Event.
 async function rpc(method: string, params: unknown) {
-  const response = await exports.default.fetch(
+  const response = await handler.fetch(
     new Request("http://example.com/mcp", {
       method: "POST",
       headers: {
+        ...Object.fromEntries(headers),
         "content-type": "application/json",
         accept: "application/json, text/event-stream",
       },
@@ -157,9 +193,11 @@ describe("untrusted note text", () => {
   });
 
   it("a corrupt stored note is reported as missing, not a crash", async () => {
-    const { env } = await import("cloudflare:workers");
     const id = crypto.randomUUID();
-    await env.NOTES.put(`note:${id}`, "{not json");
+    // Scoped key format, matching notes-store.ts: org:<orgId>:user:<userId>:note:<id>.
+    // Written directly to KV (bypassing create_note) to simulate corrupt data,
+    // under this test's own authenticated user's org/user id.
+    await env.NOTES.put(`org:${orgId}:user:${userId}:note:${id}`, "{not json");
     const result = await callTool("get_note", { id });
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain("list_notes");

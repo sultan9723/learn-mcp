@@ -10,5 +10,14 @@
 			"binding": "NOTES",
 			"id": "aa9b69a54571493faf07e0c6c2a76887"
 		}
+	],
+	// Better Auth's own data (users, sessions, OAuth clients) — auth only,
+	// kept apart from the notes data above.
+	"d1_databases": [
+		{
+			"binding": "DATABASE",
+			"database_name": "learn-mcp-step-04-auth",
+			"database_id": "60931360-886d-4fb0-aca2-ebb0d459bfdd"
+		}
 	]
 }
