@@ -23,3 +23,7 @@ Practice: 1 B, 2 D, 3 A, …   (your answers, given before you saw the key; the 
 - What I learned:
 - What was hard, and how I got past it:
 - What I will learn next on my own:
+
+## Migration note
+
+Steps 01 to 03 are still on Wrangler. This step was migrated to the cf CLI with `cf migrate`. Wrangler still runs underneath, because the Vite plugin is not added yet.
