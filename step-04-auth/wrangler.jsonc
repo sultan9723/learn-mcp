@@ -5,7 +5,7 @@
 	// The notes live in Workers KV, shared by every copy of the Worker.
 	// One binding: the code reads env.NOTES, so the namespace id goes on it.
 	"kv_namespaces": [
-		
+
 		{
 			"binding": "NOTES",
 			"id": "aa9b69a54571493faf07e0c6c2a76887"
