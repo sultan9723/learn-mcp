@@ -102,27 +102,36 @@ export function buildAuth(env: AuthEnv) {
   });
 }
 
-// Lazy per-isolate singleton: env isn't bound until the first request
-// reaches this isolate, so this can't be built at module top level. Built
-// once, then reused for the isolate's lifetime — not rebuilt per request —
-// because createHandler's mcpHandler.notify (index.ts) must persist across
-// requests on this isolate.
-let instance: ReturnType<typeof buildAuth> | undefined;
+// Thrown when the Worker is missing its auth settings, so the entry point can
+// answer with a clear 500 instead of running with an undefined secret.
+export class AuthConfigError extends Error {}
 
-// BETTER_AUTH_SECRET/BETTER_AUTH_URL aren't bindings, so `wrangler types`
-// doesn't know about them yet — they'll be set as a Worker secret and a var
-// (wrangler.jsonc/.dev.vars) in a later step, not this one. The intersection
-// type documents what getAuth needs beyond today's Cloudflare.Env without
-// touching secrets configuration now.
-export function getAuth(
-  env: Cloudflare.Env & { BETTER_AUTH_SECRET: string; BETTER_AUTH_URL: string },
-): ReturnType<typeof buildAuth> {
-  if (!instance) {
-    instance = buildAuth({
-      BETTER_AUTH_SECRET: env.BETTER_AUTH_SECRET,
-      BETTER_AUTH_URL: env.BETTER_AUTH_URL,
-      DATABASE: env.DATABASE,
-    });
+// BETTER_AUTH_SECRET and BETTER_AUTH_URL come from .dev.vars locally and from
+// a Worker secret and var in production. They're checked here at runtime
+// rather than trusted from generated types, because the types only know
+// about them when a .dev.vars file happens to exist.
+function readAuthSettings(env: Cloudflare.Env): Pick<AuthEnv, "BETTER_AUTH_SECRET" | "BETTER_AUTH_URL"> {
+  const vars = env as unknown as Record<string, unknown>;
+  const secret = vars.BETTER_AUTH_SECRET;
+  const url = vars.BETTER_AUTH_URL;
+  if (typeof secret !== "string" || secret.length < 32) {
+    throw new AuthConfigError("BETTER_AUTH_SECRET is missing or shorter than 32 characters.");
   }
-  return instance;
+  if (typeof url !== "string" || !URL.canParse(url)) {
+    throw new AuthConfigError("BETTER_AUTH_URL is missing or not a URL (e.g. http://localhost:8787).");
+  }
+  return { BETTER_AUTH_SECRET: secret, BETTER_AUTH_URL: url.replace(/\/$/, "") };
+}
+
+// A fresh Better Auth instance for THIS request. Deliberately not cached.
+//
+// Better Auth starts up asynchronously: betterAuth() creates a promise
+// (auth.$context) that every later call awaits. A Worker may only settle a
+// promise in the request that created it, so an instance cached in a module
+// variable and built by request 1 breaks request 2 whenever request 1 ended
+// before that promise settled ("This promise was created by a request that has
+// since ended", surfacing as a 500 on /token and /mcp). Only plain values may
+// live across requests; the settings are re-read here, which is cheap.
+export function authFromEnv(env: Cloudflare.Env): ReturnType<typeof buildAuth> {
+  return buildAuth({ ...readAuthSettings(env), DATABASE: env.DATABASE });
 }

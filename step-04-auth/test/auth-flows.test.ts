@@ -20,7 +20,7 @@ let handler: ReturnType<typeof createHandler>;
 beforeEach(async () => {
   await freshDatabase();
   auth = buildTestAuth();
-  handler = createHandler(auth);
+  handler = createHandler(() => auth);
 });
 
 // --- helpers --------------------------------------------------------------

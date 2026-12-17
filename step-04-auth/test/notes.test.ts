@@ -18,7 +18,7 @@ let headers: Record<string, string>;
 beforeAll(async () => {
   await freshDatabase();
   const auth = buildTestAuth();
-  handler = createHandler(auth);
+  handler = createHandler(() => auth);
 
   // Sign-up creates the personal company (src/auth.ts databaseHooks).
   const { user } = await auth.api.signUpEmail({

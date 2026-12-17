@@ -56,7 +56,7 @@ async function callToolAs(headers: Record<string, string>, name: string, args: R
 beforeAll(async () => {
   await freshDatabase();
   const auth = buildTestAuth();
-  handler = createHandler(auth);
+  handler = createHandler(() => auth);
 
   const signUp = (email: string, name: string) =>
     auth.api.signUpEmail({ body: { email, password: PASSWORD, name } }).then((r) => r.user);

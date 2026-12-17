@@ -1,3 +1,10 @@
+// Must stay the first import. Wrangler bundles with esbuild, which wraps zod
+// (pulled in by Better Auth) in a lazy initialiser, while the MCP SDK builds
+// its zod schemas the moment its module loads. Importing zod first makes it
+// initialise before the SDK runs; without this the Worker dies at startup with
+// "ZodLazy is not a constructor". Vitest doesn't bundle this way, so the
+// tests can't catch it: `cf dev` does.
+import { z } from "zod";
 import type { McpRequestContext } from "@modelcontextprotocol/server";
 import { McpServer, ResourceNotFoundError, ResourceTemplate } from "@modelcontextprotocol/server";
 import { requireMcpAuth } from "@better-auth/mcp";
@@ -8,8 +15,7 @@ import {
 } from "@better-auth/oauth-provider";
 import { createMcpHandler } from "agents/mcp/server";
 import { env } from "cloudflare:workers";
-import { z } from "zod";
-import type { buildAuth } from "./auth";
+import { AuthConfigError, authFromEnv, type buildAuth } from "./auth";
 import { type Role, getRole, listCompanyMembers } from "./members";
 import { consentPage, errorPage, signInPage } from "./pages";
 import {
@@ -76,7 +82,7 @@ function noteText(note: { id: string; title: string; body: string; category: str
  *   /sign-in, /consent                       our own pages (src/pages.ts)
  *   /mcp                                     the MCP server, bearer token required
  */
-export function createHandler(auth: Auth) {
+export function createHandler(authFor: () => Auth) {
   // Declared before buildServer so its closure can read it once it's
   // assigned below — same shape the module-level version used: the tool
   // handlers close over `mcpHandler.notify`.
@@ -363,45 +369,50 @@ export function createHandler(auth: Auth) {
   // isolate/handler instance.
   mcpHandler = createMcpHandler(buildServer);
 
-  const baseURL = String(auth.options.baseURL).replace(/\/$/, "");
-  const secret = String(auth.options.secret);
-
-  // Verifies the bearer token (signature, issuer, audience = our /mcp,
-  // expiry) before anything else runs. A missing or bad token gets a 401
-  // with the RFC 9728 WWW-Authenticate header that starts the OAuth flow.
-  const protectedMcp = requireMcpAuth(
-    auth,
-    async (request, claims) => {
-      const userId = typeof claims.sub === "string" ? claims.sub : undefined;
-      const orgId = typeof claims.org_id === "string" ? claims.org_id : undefined;
-      if (!userId || !orgId) {
-        return jsonRpcError(403, "This token has no user or company. Reconnect the server to sign in again.");
-      }
-      // The company comes from the signed token; the role comes from D1,
-      // now. No membership row means they were removed from the company
-      // after connecting, so the token no longer gets them in.
-      const role = await getRole(env.DATABASE, { userId, orgId });
-      if (!role) {
-        return jsonRpcError(403, "You are no longer a member of the company this connection is for. Reconnect to pick again.");
-      }
-      const caller: Caller = { userId, orgId, role };
-      return mcpHandler.fetch(request, {
-        authInfo: {
-          token: bearerToken(request),
-          clientId: typeof claims.client_id === "string" ? claims.client_id : "unknown",
-          scopes: typeof claims.scope === "string" ? claims.scope.split(" ") : [],
-          extra: { ...caller },
-        },
-      });
-    },
-    { resource: `${baseURL}/mcp` },
-  );
-
-  const authServerMetadata = oauthProviderAuthServerMetadata(auth);
-  const openIdMetadata = oauthProviderOpenIdConfigMetadata(auth);
-
   return {
     async fetch(request: Request): Promise<Response> {
+      // Better Auth is built per request, never kept between requests: see
+      // authFromEnv in src/auth.ts. mcpHandler (and its notify) is the part
+      // that does persist, and it holds no promise from any one request.
+      const auth = authFor();
+      const baseURL = String(auth.options.baseURL).replace(/\/$/, "");
+      const secret = String(auth.options.secret);
+
+      // Verifies the bearer token (signature, issuer, audience = our /mcp,
+      // expiry) before anything else runs. A missing or bad token gets a 401
+      // with the RFC 9728 WWW-Authenticate header that starts the OAuth flow.
+      const protectedMcp = requireMcpAuth(
+        auth,
+        async (request, claims) => {
+          const userId = typeof claims.sub === "string" ? claims.sub : undefined;
+          const orgId = typeof claims.org_id === "string" ? claims.org_id : undefined;
+          if (!userId || !orgId) {
+            return jsonRpcError(403, "This token has no user or company. Reconnect the server to sign in again.");
+          }
+          // The company comes from the signed token; the role comes from D1,
+          // now. No membership row means they were removed from the company
+          // after connecting, so the token no longer gets them in.
+          const role = await getRole(env.DATABASE, { userId, orgId });
+          if (!role) {
+            return jsonRpcError(403, "You are no longer a member of the company this connection is for. Reconnect to pick again.");
+          }
+          const caller: Caller = { userId, orgId, role };
+          return mcpHandler.fetch(request, {
+            authInfo: {
+              token: bearerToken(request),
+              clientId: typeof claims.client_id === "string" ? claims.client_id : "unknown",
+              scopes: typeof claims.scope === "string" ? claims.scope.split(" ") : [],
+              extra: { ...caller },
+            },
+          });
+        },
+        { resource: `${baseURL}/mcp` },
+      );
+
+      const authServerMetadata = oauthProviderAuthServerMetadata(auth);
+      const openIdMetadata = oauthProviderOpenIdConfigMetadata(auth);
+
+
       const { pathname } = new URL(request.url);
 
       if (pathname === "/mcp") return protectedMcp(request);
@@ -449,6 +460,26 @@ export function createHandler(auth: Auth) {
     notify: mcpHandler.notify,
   };
 }
+
+// The Worker's entry point. createHandler is built once per isolate and holds
+// no auth instance: it asks for a fresh one on every request (see authFromEnv),
+// so mcpHandler.notify keeps reaching listeners on this isolate while nothing
+// request-bound outlives its request.
+const worker = createHandler(() => authFromEnv(env));
+
+export default {
+  async fetch(request: Request): Promise<Response> {
+    try {
+      return await worker.fetch(request);
+    } catch (error) {
+      if (error instanceof AuthConfigError) {
+        // Names the missing setting, never its value.
+        return new Response(`Server not configured: ${error.message}`, { status: 500 });
+      }
+      throw error;
+    }
+  },
+} satisfies ExportedHandler<Env>;
 
 function bearerToken(request: Request): string {
   return (request.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
