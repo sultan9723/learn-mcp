@@ -1,54 +1,45 @@
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, it } from "vitest";
 import { createHandler } from "../src/index";
-import { createTestAuth } from "./helpers/auth";
+import { BASE_URL, buildTestAuth, freshDatabase } from "./helpers/d1";
+import { PASSWORD, connectAs, mcpHeaders, registerClient } from "./helpers/oauth";
 
-// One authenticated user, one org: these tests exercise the CRUD/resource/
-// prompt behaviour from steps 2-3, now through the same auth path every
-// real request takes (see tenant-isolation.test.ts for the isolation rules
-// this step adds).
-const auth = createTestAuth();
-const handler = createHandler(auth);
+// One signed-in user in their personal company: these tests exercise the
+// CRUD/resource/prompt behaviour from steps 2-3, now through the same auth
+// path every real request takes: a real OAuth access token on /mcp (see
+// tenant-isolation.test.ts for the isolation rules this step adds).
+let handler: ReturnType<typeof createHandler>;
 
 let nextId = 1;
 let userId: string;
 let orgId: string;
-let headers: Headers;
+let headers: Record<string, string>;
 
 beforeAll(async () => {
-  const ctx = await auth.$context;
-  if (!ctx.test) throw new Error("testUtils() plugin not loaded");
-  const test = ctx.test;
-  // TestHelpers types these as optional because testUtils() doesn't know
-  // statically that organization() is also loaded — it is, per createTestAuth.
-  const createOrganization = test.createOrganization!;
-  const saveOrganization = test.saveOrganization!;
-  const addMember = test.addMember!;
+  await freshDatabase();
+  const auth = buildTestAuth();
+  handler = createHandler(auth);
 
-  const org = createOrganization({ name: "Org", slug: "org" });
-  await saveOrganization(org);
-  orgId = org.id as string;
-
-  const user = test.createUser({ email: "rep@org.test" });
-  await test.saveUser(user);
+  // Sign-up creates the personal company (src/auth.ts databaseHooks).
+  const { user } = await auth.api.signUpEmail({
+    body: { email: "rep@org.test", password: PASSWORD, name: "Rep" },
+  });
   userId = user.id;
-  await addMember({ organizationId: orgId, userId: user.id, role: "member" });
+  const row = await env.DATABASE.prepare(`SELECT organizationId FROM member WHERE userId = ?`)
+    .bind(userId)
+    .first<{ organizationId: string }>();
+  orgId = row!.organizationId;
 
-  headers = await test.getAuthHeaders({ userId: user.id });
-  await auth.api.setActiveOrganization({ body: { organizationId: orgId }, headers });
+  headers = mcpHeaders(await connectAs(handler, await registerClient(handler), "rep@org.test"));
 });
 
 // Sends one JSON-RPC request to /mcp and returns the parsed JSON-RPC response.
 // The server may answer as plain JSON or as one Server-Sent Event.
 async function rpc(method: string, params: unknown) {
   const response = await handler.fetch(
-    new Request("http://example.com/mcp", {
+    new Request(`${BASE_URL}/mcp`, {
       method: "POST",
-      headers: {
-        ...Object.fromEntries(headers),
-        "content-type": "application/json",
-        accept: "application/json, text/event-stream",
-      },
+      headers,
       body: JSON.stringify({ jsonrpc: "2.0", id: nextId++, method, params }),
     }),
   );
@@ -64,7 +55,7 @@ async function callTool(name: string, args: Record<string, unknown>) {
 }
 
 describe("tool definitions", () => {
-  it("lists the four notes tools with the right annotations", async () => {
+  it("lists the four notes tools and list_company_members, with the right annotations", async () => {
     const { result } = await rpc("tools/list", {});
     const byName = Object.fromEntries(
       result.tools.map((t: { name: string }) => [t.name, t]),
@@ -73,6 +64,7 @@ describe("tool definitions", () => {
       "create_note",
       "delete_note",
       "get_note",
+      "list_company_members",
       "list_notes",
     ]);
     expect(byName.list_notes.annotations.readOnlyHint).toBe(true);

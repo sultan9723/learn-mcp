@@ -1,53 +1,40 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { env } from "cloudflare:workers";
+import { beforeAll, describe, expect, it } from "vitest";
 import { createHandler } from "../src/index";
-import { createTestAuth } from "./helpers/auth";
+import { BASE_URL, buildTestAuth, freshDatabase } from "./helpers/d1";
+import { PASSWORD, connectAs, mcpHeaders, registerClient } from "./helpers/oauth";
 
 // Tenant isolation: a user's notes must be invisible and unreachable to any
 // other user, whether that user is in a different company or the same one
 // (notes-store.ts keys by org AND user, per the README: "each user sees
 // only their own notes").
 //
-// Test setup goes through Better Auth's own documented server-side surfaces,
-// not hand-built tokens:
-//   - the testUtils() plugin for createUser/saveUser, createOrganization/
-//     saveOrganization, addMember and getAuthHeaders, all with no HTTP round
-//     trip: https://better-auth.com/docs/plugins/test-utils
-//   - the server-side API for auth.api.setActiveOrganization, so each
-//     session's activeOrganizationId matches the org we just put the user
-//     in: https://better-auth.com/docs/concepts/api
-//   - the organization plugin's server API for the method names and
-//     parameters above: https://better-auth.com/docs/plugins/organization
-//
-// This file builds its own auth instance (test/helpers/auth.ts) and passes
-// it straight to createHandler — it never touches src/index.ts's own
-// (currently nonexistent) default export, so there's no cross-isolate
-// timing to reason about: the same `auth` object the test calls through
-// testUtils() is the exact object createHandler's fetch() validates
-// sessions against.
+// Every caller here holds a real OAuth access token from the real flow
+// (test/helpers/oauth.ts): the company they act in is the org_id signed into
+// that token, and their role is read from D1 on each request. The real
+// src/auth.ts config runs against a local D1 with the real migration.
 
-const auth = createTestAuth();
-const handler = createHandler(auth);
-let test: NonNullable<Awaited<typeof auth.$context>["test"]>;
+let handler: ReturnType<typeof createHandler>;
 
-// Org 1 has two users (for same-company isolation), org 2 has one.
+// Org 1 = A1's personal company, which A2 also joins as a member.
+// Org 2 = B's personal company.
 let org1Id: string;
-let org2Id: string;
-let userA1: { id: string };
-let userA2: { id: string };
-let userB: { id: string };
-let headersA1: Headers;
-let headersA2: Headers;
-let headersB: Headers;
+let headersA1: Record<string, string>;
+let headersA2: Record<string, string>;
+let headersB: Record<string, string>;
 
-async function rpc(method: string, params: unknown, headers: Headers) {
+async function personalOrgOf(userId: string): Promise<string> {
+  const row = await env.DATABASE.prepare(`SELECT organizationId FROM member WHERE userId = ?`)
+    .bind(userId)
+    .first<{ organizationId: string }>();
+  return row!.organizationId;
+}
+
+async function rpc(method: string, params: unknown, headers: Record<string, string>) {
   const response = await handler.fetch(
-    new Request("http://example.com/mcp", {
+    new Request(`${BASE_URL}/mcp`, {
       method: "POST",
-      headers: {
-        ...Object.fromEntries(headers),
-        "content-type": "application/json",
-        accept: "application/json, text/event-stream",
-      },
+      headers,
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: Math.floor(Math.random() * 1e9),
@@ -61,69 +48,31 @@ async function rpc(method: string, params: unknown, headers: Headers) {
   return JSON.parse(dataLine ? dataLine.slice(5) : text);
 }
 
-async function callToolAs(headers: Headers, name: string, args: Record<string, unknown>) {
+async function callToolAs(headers: Record<string, string>, name: string, args: Record<string, unknown>) {
   const message = await rpc("tools/call", { name, arguments: args }, headers);
   return message.result;
 }
 
 beforeAll(async () => {
-  const ctx = await auth.$context;
-  if (!ctx.test) throw new Error("testUtils() plugin not loaded");
-  test = ctx.test;
-  // TestHelpers types these as optional because testUtils() doesn't know
-  // statically that organization() is also loaded — it is, per createTestAuth.
-  const createOrganization = test.createOrganization!;
-  const saveOrganization = test.saveOrganization!;
-  const addMember = test.addMember!;
+  await freshDatabase();
+  const auth = buildTestAuth();
+  handler = createHandler(auth);
 
-  const org1 = createOrganization({ name: "Org One", slug: "org-one" });
-  await saveOrganization(org1);
-  org1Id = org1.id as string;
+  const signUp = (email: string, name: string) =>
+    auth.api.signUpEmail({ body: { email, password: PASSWORD, name } }).then((r) => r.user);
+  const a1 = await signUp("a1@org-one.test", "A1");
+  const a2 = await signUp("a2@org-one.test", "A2");
+  const b = await signUp("b@org-two.test", "B");
 
-  const org2 = createOrganization({ name: "Org Two", slug: "org-two" });
-  await saveOrganization(org2);
-  org2Id = org2.id as string;
+  org1Id = await personalOrgOf(a1.id);
+  // A2 joins A1's company as a plain member (server-side API, no session).
+  await auth.api.addMember({ body: { userId: a2.id, organizationId: org1Id, role: "member" } });
 
-  const a1 = test.createUser({ email: "a1@org-one.test" });
-  await test.saveUser(a1);
-  userA1 = a1;
-  await addMember({ organizationId: org1Id, userId: a1.id, role: "member" });
-
-  const a2 = test.createUser({ email: "a2@org-one.test" });
-  await test.saveUser(a2);
-  userA2 = a2;
-  await addMember({ organizationId: org1Id, userId: a2.id, role: "member" });
-
-  const b = test.createUser({ email: "b@org-two.test" });
-  await test.saveUser(b);
-  userB = b;
-  await addMember({ organizationId: org2Id, userId: b.id, role: "member" });
-
-  headersA1 = await test.getAuthHeaders({ userId: userA1.id });
-  await auth.api.setActiveOrganization({
-    body: { organizationId: org1Id },
-    headers: headersA1,
-  });
-
-  headersA2 = await test.getAuthHeaders({ userId: userA2.id });
-  await auth.api.setActiveOrganization({
-    body: { organizationId: org1Id },
-    headers: headersA2,
-  });
-
-  headersB = await test.getAuthHeaders({ userId: userB.id });
-  await auth.api.setActiveOrganization({
-    body: { organizationId: org2Id },
-    headers: headersB,
-  });
-});
-
-afterAll(async () => {
-  await test.deleteUser(userA1.id);
-  await test.deleteUser(userA2.id);
-  await test.deleteUser(userB.id);
-  await test.deleteOrganization!(org1Id);
-  await test.deleteOrganization!(org2Id);
+  const clientId = await registerClient(handler);
+  headersA1 = mcpHeaders(await connectAs(handler, clientId, "a1@org-one.test"));
+  // A2 picks org 1 (not their own personal company) before connecting.
+  headersA2 = mcpHeaders(await connectAs(handler, clientId, "a2@org-one.test", org1Id));
+  headersB = mcpHeaders(await connectAs(handler, clientId, "b@org-two.test"));
 });
 
 describe("cross-company isolation (org 1 vs org 2)", () => {
@@ -220,5 +169,36 @@ describe("regression: each user's own CRUD still works under the new key shape",
 
     const deleted = await callToolAs(headersA1, "delete_note", { id });
     expect(deleted.structuredContent.deletedId).toBe(id);
+  });
+});
+
+describe("admin-only list_company_members", () => {
+  it("a member calling it directly by name gets a 403-style error and no member data", async () => {
+    const asA2 = await callToolAs(headersA2, "list_company_members", {});
+    expect(asA2.isError).toBe(true);
+    expect(asA2.content[0].text).toMatch(/403/);
+    expect(JSON.stringify(asA2)).not.toContain("a1@org-one.test");
+  });
+
+  it("an admin sees their own company's members, and only those", async () => {
+    const asA1 = await callToolAs(headersA1, "list_company_members", {});
+    expect(asA1.isError).toBeFalsy();
+    const emails = asA1.structuredContent.members.map((m: { email: string }) => m.email).sort();
+    expect(emails).toEqual(["a1@org-one.test", "a2@org-one.test"]);
+  });
+
+  it("a removed member's token stops working at once, before it expires", async () => {
+    await env.DATABASE.prepare(`DELETE FROM member WHERE organizationId = ? AND userId <> (
+      SELECT userId FROM member WHERE organizationId = ? AND role = 'admin')`)
+      .bind(org1Id, org1Id)
+      .run();
+    const res = await handler.fetch(
+      new Request(`${BASE_URL}/mcp`, {
+        method: "POST",
+        headers: headersA2,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      }),
+    );
+    expect(res.status).toBe(403);
   });
 });

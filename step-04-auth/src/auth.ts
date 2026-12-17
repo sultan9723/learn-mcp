@@ -1,6 +1,7 @@
 import { betterAuth } from "better-auth";
 import { organization, jwt } from "better-auth/plugins";
 import { mcp } from "@better-auth/mcp";
+import { createPersonalCompany, getPersonalOrgId, getRole } from "./members";
 
 // What buildAuth needs from an environment: just enough to configure
 // Better Auth, not the whole Cloudflare.Env. This lets the (separate,
@@ -19,10 +20,27 @@ export function buildAuth(env: AuthEnv) {
     secret: env.BETTER_AUTH_SECRET,
     baseURL: env.BETTER_AUTH_URL,
     database: env.DATABASE,
+    // How people prove who they are on our /sign-in page. Email and password
+    // for now; the optional SSO plugin (README step 9) can sit beside it.
+    emailAndPassword: { enabled: true },
+    databaseHooks: {
+      user: {
+        create: {
+          // Every user belongs to a company. A brand-new user gets a
+          // personal one, with them as admin. Plain D1 rather than the
+          // hook's context, whose type allows null, and as one batch so
+          // the company and the membership are written together. If it
+          // throws, the user exists without a company, and getting an org
+          // for the token (consentReferenceId below) then fails closed.
+          after: async (user) => {
+            await createPersonalCompany(env.DATABASE, user);
+          },
+        },
+      },
+    },
     plugins: [
-      // Every user belongs to a company (a tenant) with a role. Does not
-      // create one on sign-up by itself — that still needs an explicit
-      // databaseHooks.user.create.after hook, not written yet.
+      // Every user belongs to a company (a tenant) with a role. It doesn't
+      // create one on sign-up by itself: databaseHooks above does that.
       organization(),
       // mcp() is itself the OAuth 2.1 provider (built on oauthProvider()) —
       // do not also register oauthProvider() separately.
@@ -30,10 +48,9 @@ export function buildAuth(env: AuthEnv) {
         // The canonical MCP resource URL (RFC 8707/9728): issued tokens are
         // audience-bound to it. Must match the deployed /mcp endpoint.
         resource: `${env.BETTER_AUTH_URL}/mcp`,
-        // Required by McpOptions (built on oauth-provider's OAuthOptions).
-        // Placeholders: these routes don't exist in this Worker yet — that's
-        // "Protect the MCP endpoint" / OAuth metadata work, a later step,
-        // not part of auth.ts.
+        // Our own pages, served by src/index.ts (HTML in src/pages.ts).
+        // Authorize redirects here with a signed query that the pages post
+        // back as oauth_query.
         loginPage: "/sign-in",
         consentPage: "/consent",
         // cimd() (Client ID Metadata Documents) is parked: its one shipped
@@ -43,15 +60,41 @@ export function buildAuth(env: AuthEnv) {
         // Dynamic Client Registration is the fallback the MCP spec still
         // allows, so it's turned on here instead.
         //
-        // Tradeoff, for NOTES.md: this makes client registration open and
-        // unreviewed — any app can self-register under any name/redirect
-        // URI, with no owner-side approval step (no token-validator
-        // callback is defined below, which is what would gate it). This
-        // does not affect user sign-in or consent, only which app is
-        // allowed to ask for it. CIMD would close this gap by having the
-        // client prove its identity via a document it publishes, rather
-        // than just asserting one.
+        // allowDynamicClientRegistration only opens POST /oauth2/register to
+        // a signed-in user or a holder of an initial access token. Claude and
+        // ChatGPT register with neither, so they also need
+        // allowUnauthenticatedClientRegistration.
+        //
+        // Tradeoff, for NOTES.md: the second flag makes registration open
+        // and unreviewed. Any app can register under any name and redirect
+        // URI with no approval step. It doesn't weaken sign-in or consent,
+        // but the client name on the consent page is unverified, which is
+        // why /consent also shows the redirect URI. CIMD would close the
+        // gap by making the client prove its identity with a document it
+        // publishes on its own domain.
         allowDynamicClientRegistration: true,
+        allowUnauthenticatedClientRegistration: true,
+        // Which company this connection is for. Picked once, at consent,
+        // and stored with the consent as its reference. The session's active
+        // company if the user is (still) a member of it, else their personal
+        // one. No company means no token: throwing fails the flow closed.
+        postLogin: {
+          // Required by the type but never visited: shouldRedirect is always
+          // false because there's no company picker yet.
+          page: "/sign-in",
+          shouldRedirect: () => false,
+          consentReferenceId: async ({ user, session }) => {
+            const active = (session as { activeOrganizationId?: string | null }).activeOrganizationId;
+            if (active && (await getRole(env.DATABASE, { userId: user.id, orgId: active }))) return active;
+            const personal = await getPersonalOrgId(env.DATABASE, user.id);
+            if (!personal) throw new Error(`user ${user.id} has no company; refusing to issue a token`);
+            return personal;
+          },
+        },
+        // Puts that company in the signed access token as org_id. The role is
+        // deliberately NOT a claim: it would stay stale until the token
+        // expires, so /mcp reads it from the member table on every request.
+        customAccessTokenClaims: ({ referenceId }) => (referenceId ? { org_id: referenceId } : {}),
       }),
       // Signs the access tokens MCP clients send on every request.
       jwt(),

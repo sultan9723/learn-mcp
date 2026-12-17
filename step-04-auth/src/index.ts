@@ -1,8 +1,17 @@
 import type { McpRequestContext } from "@modelcontextprotocol/server";
 import { McpServer, ResourceNotFoundError, ResourceTemplate } from "@modelcontextprotocol/server";
+import { requireMcpAuth } from "@better-auth/mcp";
+import {
+  oauthProviderAuthServerMetadata,
+  oauthProviderOpenIdConfigMetadata,
+  verifyOAuthQueryParams,
+} from "@better-auth/oauth-provider";
 import { createMcpHandler } from "agents/mcp/server";
 import { env } from "cloudflare:workers";
 import { z } from "zod";
+import type { buildAuth } from "./auth";
+import { type Role, getRole, listCompanyMembers } from "./members";
+import { consentPage, errorPage, signInPage } from "./pages";
 import {
   CategorySchema,
   NoteSchema,
@@ -14,18 +23,13 @@ import {
   listNotes,
 } from "./notes-store";
 
-// What this Worker needs from an auth instance — not the whole Better Auth
-// surface, just the one call below. A structural interface, not an import
-// of the `better-auth` package: src/ never constructs or even names a
-// concrete auth implementation. createHandler takes one as a parameter, so
-// the real (future, D1-backed) instance and the test suite's in-memory one
-// both satisfy this shape without this file knowing which one it was handed.
-export interface AuthLike {
-  api: {
-    getSession(opts: { headers: Headers }): Promise<{
-      session: { userId: string; token: string; activeOrganizationId?: string | null };
-    } | null>;
-  };
+// The real Better Auth instance (src/auth.ts). index.ts only takes it as a
+// parameter; it never builds one, so tests hand in their own over a local D1.
+export type Auth = ReturnType<typeof buildAuth>;
+
+/** What every tool handler gets: from the verified token and a fresh D1 lookup. */
+interface Caller extends Owner {
+  role: Role;
 }
 
 // IDs are UUIDs from crypto.randomUUID(), so reject anything else early.
@@ -64,17 +68,15 @@ function noteText(note: { id: string; title: string; body: string; category: str
 }
 
 /**
- * Builds this Worker's fetch handler around a given auth instance. Nothing
- * in src/ constructs that instance: createHandler takes it as a parameter
- * so src/ never imports better-auth's test-only surfaces (testUtils(), the
- * memory adapter) — those live in test/helpers/auth.ts, which the test
- * suite imports directly and src/ never touches. A later pass builds the
- * real, D1-backed instance somewhere else (not src/index.ts) and exports
- * `export default createHandler(realAuth)` from this file; until then this
- * Worker has no deployable default export on purpose — deploying it is out
- * of scope for this pass.
+ * Builds this Worker's fetch handler around a given auth instance. Routes:
+ *   /api/auth/*                              Better Auth (sign-in, OAuth endpoints)
+ *   /.well-known/oauth-authorization-server  where clients discover the endpoints
+ *   /.well-known/openid-configuration        same, OIDC flavour
+ *   /.well-known/oauth-protected-resource*   RFC 9728 metadata for /mcp (served by mcp())
+ *   /sign-in, /consent                       our own pages (src/pages.ts)
+ *   /mcp                                     the MCP server, bearer token required
  */
-export function createHandler(auth: AuthLike) {
+export function createHandler(auth: Auth) {
   // Declared before buildServer so its closure can read it once it's
   // assigned below — same shape the module-level version used: the tool
   // handlers close over `mcpHandler.notify`.
@@ -83,7 +85,7 @@ export function createHandler(auth: AuthLike) {
   // Called once for EVERY request. Builds a fresh server each time.
   //
   // `ctx.authInfo` is what this handler's own fetch() (below) resolved from
-  // the verified session before this factory ever ran (see
+  // the verified access token before this factory ever ran (see
   // createMcpHandler's own docs: "The entry performs no token verification:
   // authInfo given to fetch is passed through to handlers and the factory
   // as-is"). The owner identity below is the *only* source every tool
@@ -91,13 +93,15 @@ export function createHandler(auth: AuthLike) {
   // model-controlled input, and the README's tenant-isolation requirement
   // depends on that never being true.
   function buildServer(ctx: McpRequestContext): McpServer {
-    const owner = ctx.authInfo?.extra as Owner | undefined;
-    if (!owner) {
+    const caller = ctx.authInfo?.extra as Caller | undefined;
+    if (!caller) {
       // fetch() always resolves authInfo before calling the handler (see
       // below), so reaching here would be a bug in that wiring, not a
       // request this server should ever actually receive.
       throw new Error("buildServer called without a resolved owner");
     }
+    // Notes are keyed by company and user only, exactly as before.
+    const owner: Owner = { orgId: caller.orgId, userId: caller.userId };
 
     const server = new McpServer({
       name: "learn-mcp-step-04",
@@ -245,6 +249,35 @@ export function createHandler(auth: AuthLike) {
       },
     );
 
+    // Admin-only. Registered for everyone on purpose: hiding it from members
+    // wouldn't stop a direct call by name, so the role check lives in
+    // listCompanyMembers and runs on every call. A member gets a clear
+    // 403-style error instead of "unknown tool".
+    server.registerTool(
+      "list_company_members",
+      {
+        title: "List company members",
+        description:
+          "List everyone in the user's company with their email and role (admin or member). " +
+          "Only company admins can use this; for anyone else it returns a 403 error. " +
+          "Takes no arguments: the company is the one the user chose when they connected.",
+        inputSchema: z.object({}),
+        outputSchema: z.object({
+          members: z.array(z.object({ name: z.string(), email: z.string(), role: z.string() })),
+        }),
+        annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+      },
+      async () => {
+        const result = await listCompanyMembers(env.DATABASE, caller);
+        if (!result.ok) return toolError(result.error);
+        const lines = result.members.map((m) => `- ${m.name} <${m.email}> (${m.role})`);
+        return {
+          content: [{ type: "text", text: `${result.members.length} member(s):\n${lines.join("\n")}` }],
+          structuredContent: { members: result.members },
+        };
+      },
+    );
+
     // Every note, also reachable as a resource: note://{id}. The host (or
     // the user, in a client that has an "attach" menu) decides when to
     // pull one into context — the model never calls this the way it calls
@@ -330,34 +363,97 @@ export function createHandler(auth: AuthLike) {
   // isolate/handler instance.
   mcpHandler = createMcpHandler(buildServer);
 
-  return {
-    async fetch(request: Request) {
-      const session = await auth.api.getSession({ headers: request.headers });
-      if (!session) {
-        return new Response(
-          "Unauthorized: sign in and send the session cookie on every request.",
-          { status: 401 },
-        );
-      }
+  const baseURL = String(auth.options.baseURL).replace(/\/$/, "");
+  const secret = String(auth.options.secret);
 
-      const orgId = session.session.activeOrganizationId;
-      if (!orgId) {
-        return new Response(
-          "No active company: call setActiveOrganization before using this server.",
-          { status: 403 },
-        );
+  // Verifies the bearer token (signature, issuer, audience = our /mcp,
+  // expiry) before anything else runs. A missing or bad token gets a 401
+  // with the RFC 9728 WWW-Authenticate header that starts the OAuth flow.
+  const protectedMcp = requireMcpAuth(
+    auth,
+    async (request, claims) => {
+      const userId = typeof claims.sub === "string" ? claims.sub : undefined;
+      const orgId = typeof claims.org_id === "string" ? claims.org_id : undefined;
+      if (!userId || !orgId) {
+        return jsonRpcError(403, "This token has no user or company. Reconnect the server to sign in again.");
       }
-
-      const owner: Owner = { orgId, userId: session.session.userId };
+      // The company comes from the signed token; the role comes from D1,
+      // now. No membership row means they were removed from the company
+      // after connecting, so the token no longer gets them in.
+      const role = await getRole(env.DATABASE, { userId, orgId });
+      if (!role) {
+        return jsonRpcError(403, "You are no longer a member of the company this connection is for. Reconnect to pick again.");
+      }
+      const caller: Caller = { userId, orgId, role };
       return mcpHandler.fetch(request, {
         authInfo: {
-          token: session.session.token,
-          clientId: owner.userId,
-          scopes: [],
-          extra: { ...owner },
+          token: bearerToken(request),
+          clientId: typeof claims.client_id === "string" ? claims.client_id : "unknown",
+          scopes: typeof claims.scope === "string" ? claims.scope.split(" ") : [],
+          extra: { ...caller },
         },
       });
     },
+    { resource: `${baseURL}/mcp` },
+  );
+
+  const authServerMetadata = oauthProviderAuthServerMetadata(auth);
+  const openIdMetadata = oauthProviderOpenIdConfigMetadata(auth);
+
+  return {
+    async fetch(request: Request): Promise<Response> {
+      const { pathname } = new URL(request.url);
+
+      if (pathname === "/mcp") return protectedMcp(request);
+
+      if (pathname.startsWith("/api/auth/") || pathname.startsWith("/.well-known/oauth-protected-resource")) {
+        return auth.handler(request);
+      }
+      if (pathname.startsWith("/.well-known/oauth-authorization-server")) return authServerMetadata(request);
+      if (pathname.startsWith("/.well-known/openid-configuration")) return openIdMetadata(request);
+
+      if (request.method === "GET" && pathname === "/sign-in") {
+        const oauthQuery = new URL(request.url).search.slice(1);
+        if (!(await verifyOAuthQueryParams(oauthQuery, secret))) {
+          return errorPage(400, "This sign-in link is invalid or has expired. Go back to the app and connect again.");
+        }
+        return signInPage(oauthQuery);
+      }
+
+      if (request.method === "GET" && pathname === "/consent") {
+        const url = new URL(request.url);
+        const oauthQuery = url.search.slice(1);
+        // Only show details that Better Auth itself signed: an unsigned
+        // query could put any name or redirect URI on this page.
+        if (!(await verifyOAuthQueryParams(oauthQuery, secret))) {
+          return errorPage(400, "This consent link is invalid or has expired. Go back to the app and connect again.");
+        }
+        const session = await auth.api.getSession({ headers: request.headers });
+        if (!session) return Response.redirect(`${baseURL}/sign-in?${oauthQuery}`, 302);
+
+        const clientId = url.searchParams.get("client_id") ?? "";
+        const client = await env.DATABASE.prepare(`SELECT name FROM oauthClient WHERE clientId = ?`)
+          .bind(clientId)
+          .first<{ name: string | null }>();
+        if (!client) return errorPage(400, "The app asking for access is not registered.");
+        return consentPage({
+          clientName: client.name || clientId,
+          redirectUri: url.searchParams.get("redirect_uri") ?? "",
+          scopes: (url.searchParams.get("scope") ?? "").split(" ").filter(Boolean),
+          oauthQuery,
+        });
+      }
+
+      return new Response("Not found", { status: 404 });
+    },
     notify: mcpHandler.notify,
   };
+}
+
+function bearerToken(request: Request): string {
+  return (request.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
+}
+
+function jsonRpcError(status: number, message: string): Response {
+  return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32001, message } }, { status });
 }
