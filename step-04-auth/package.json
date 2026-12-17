@@ -4,8 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "dev": "cf dev",
+    "deploy": "cf deploy",
     "typecheck": "wrangler types && tsc",
     "test": "vitest run",
     "test:smoke": "node --test \"smoke/*.smoke.mjs\""
