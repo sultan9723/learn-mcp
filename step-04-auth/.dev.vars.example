@@ -1,0 +1,11 @@
+# Local settings for `npx cf dev`. Copy this file to .dev.vars (git-ignored)
+# and fill in the values there. Never put real values in this file.
+
+# Random, at least 32 characters. Signs sessions and OAuth state. Generate one:
+#   node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
+# In production this is a Worker secret, never a var.
+BETTER_AUTH_SECRET=
+
+# Where this Worker is reachable, with no trailing slash.
+# Local: http://localhost:8787   Production: your workers.dev URL
+BETTER_AUTH_URL=
